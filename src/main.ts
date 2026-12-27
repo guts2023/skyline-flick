@@ -1,4 +1,6 @@
 import './style.css';
+import { ensureAudio, isMuted, sfx, toggleMute } from './audio';
+import { downloadScoreCard, scoreCardText, type ScoreCardData } from './scorecard';
 
 // Skyline Flick — 90s booth challenge: Flick (30s) -> Tracking (30s) -> Decision (30s)
 // Pure Canvas 2D, no backend, offline leaderboard via localStorage.
@@ -29,6 +31,10 @@ const timerEl = document.getElementById('timer')!;
 const scoreEl = document.getElementById('score')!;
 const comboEl = document.getElementById('combo')!;
 const promptEl = document.getElementById('prompt')!;
+const bannerEl = document.getElementById('phase-banner')!;
+const bannerTitle = document.getElementById('banner-title')!;
+const bannerSub = document.getElementById('banner-sub')!;
+const muteBtn = document.getElementById('mute-btn') as HTMLButtonElement;
 
 let W = 0, H = 0, DPR = 1;
 function resize(): void {
@@ -59,11 +65,32 @@ let combo = 0, maxCombo = 0, hits = 0, shots = 0, reactionSum = 0, reactionCount
 let spawnTimer = 0;
 let comet = { x: 0, y: 0, t: 0 };
 let dwellMs = 0;
+let trackingCarry = 0; // fractional tracking points (frame-rate independent)
+let trackTickAt = 0;   // next soft tick while dwelling on the comet
+let lastCountdownSec = -1;
 let decisionPrompt = { shape: 'circle' as Shape, colorIdx: 0, until: 0 };
 
 const totalScore = (): number => phaseScores.flick + phaseScores.tracking + phaseScores.decision;
 const rand = (a: number, b: number): number => a + Math.random() * (b - a);
 const pick = <T,>(arr: T[]): T => arr[Math.floor(Math.random() * arr.length)];
+
+// ---------- phase banner + mute ----------
+/** Non-blocking centre banner for phase transitions (CSS auto-fades it). */
+function showBanner(title: string, sub: string): void {
+  bannerTitle.textContent = title;
+  bannerSub.textContent = sub;
+  bannerEl.classList.remove('show');
+  void bannerEl.offsetWidth; // restart the CSS animation
+  bannerEl.classList.add('show');
+}
+
+function renderMuteBtn(): void {
+  const m = isMuted();
+  muteBtn.textContent = m ? '🔇 Muted' : '🔊 Sound';
+  muteBtn.setAttribute('aria-pressed', String(m));
+}
+muteBtn.addEventListener('click', () => { toggleMute(); renderMuteBtn(); lastInput = performance.now(); });
+renderMuteBtn();
 
 // ---------- leaderboard ----------
 function loadBoard(): BoardEntry[] {
@@ -72,17 +99,72 @@ function loadBoard(): BoardEntry[] {
 function saveBoard(board: BoardEntry[]): void {
   localStorage.setItem(BOARD_KEY, JSON.stringify(board.slice(0, 10)));
 }
+const esc = (s: string): string =>
+  s.replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]!));
+
 function boardHtml(highlight?: string): string {
   const board = loadBoard();
   if (!board.length) return '<p>No scores yet — be the first on the wall!</p>';
   const rows = board.map((e, i) =>
-    `<tr class="${e.name === highlight ? 'me' : ''}"><td>${i + 1}</td><td>${e.name}</td><td>${e.score.toLocaleString()}</td></tr>`).join('');
+    `<tr class="${e.name === highlight ? 'me' : ''}"><td>${i + 1}</td><td>${esc(String(e.name))}</td><td>${Number(e.score || 0).toLocaleString()}</td></tr>`).join('');
   return `<table class="board"><tr><th>#</th><th>PLAYER</th><th>SCORE</th></tr>${rows}</table>`;
+}
+
+// Booth ops: back up / restore / reset the day's board as JSON.
+function sanitizeBoard(raw: unknown): BoardEntry[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((e): e is BoardEntry => !!e && typeof e === 'object'
+      && typeof (e as BoardEntry).name === 'string'
+      && Number.isFinite(Number((e as BoardEntry).score)))
+    .map((e) => ({
+      name: e.name.replace(/[^a-z0-9·]/gi, '').toUpperCase().slice(0, 3).padEnd(3, '·'),
+      score: Math.max(0, Math.floor(Number(e.score))),
+      date: typeof e.date === 'string' ? e.date : new Date().toISOString(),
+    }))
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 10);
+}
+function boardToolsHtml(): string {
+  return `<div class="board-tools">
+    <button id="export-btn" style="background:#123a56">⬇ EXPORT BOARD</button>
+    <button id="import-btn" style="background:#123a56">⬆ IMPORT</button>
+    <button id="clear-btn" style="background:#123a56">✕ CLEAR DAY</button>
+    <input id="import-file" type="file" accept="application/json" hidden />
+  </div>`;
+}
+function wireBoardTools(rerender: () => void): void {
+  document.getElementById('export-btn')?.addEventListener('click', () => {
+    const blob = new Blob([JSON.stringify(loadBoard(), null, 2)], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `skyline-flick-board-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    lastInput = performance.now();
+  });
+  const file = document.getElementById('import-file') as HTMLInputElement | null;
+  document.getElementById('import-btn')?.addEventListener('click', () => file?.click());
+  file?.addEventListener('change', async () => {
+    const f = file.files?.[0];
+    if (!f) return;
+    try { saveBoard(sanitizeBoard(JSON.parse(await f.text()))); } catch { /* keep old board */ }
+    lastInput = performance.now();
+    rerender();
+  });
+  document.getElementById('clear-btn')?.addEventListener('click', (ev) => {
+    const btn = ev.currentTarget as HTMLButtonElement;
+    if (btn.dataset.armed !== '1') { btn.dataset.armed = '1'; btn.textContent = 'SURE? TAP AGAIN'; return; }
+    saveBoard([]);
+    lastInput = performance.now();
+    rerender();
+  });
 }
 
 // ---------- overlays ----------
 function showAttract(): void {
   phase = 'attract'; targets = []; promptEl.textContent = '';
+  overlay.className = 'attract';
   phaseLabel.textContent = 'SKYLINE FLICK'; timerEl.textContent = ''; scoreEl.textContent = '0'; comboEl.textContent = '';
   overlay.innerHTML = `
     <h1>SKYLINE FLICK</h1>
@@ -90,12 +172,15 @@ function showAttract(): void {
        then hit only the <b>matching</b> shape + color. Mouse or touch — one hand, no tutorial.</p>
     <button id="start-btn">▶ START CHALLENGE</button>
     <p class="pulse">Top score today gets on the wall</p>
-    ${boardHtml()}`;
+    ${boardHtml()}
+    ${boardToolsHtml()}`;
   document.getElementById('start-btn')!.addEventListener('click', startRun);
+  wireBoardTools(showAttract);
   lastInput = performance.now();
 }
 
 function showBoardScreen(): void {
+  overlay.className = 'attract';
   phaseLabel.textContent = 'SKYLINE FLICK — LEADERBOARD'; timerEl.textContent = ''; scoreEl.textContent = '';
   const render = (): void => {
     overlay.innerHTML = `<h1>🏆 LEADERBOARD</h1>${boardHtml()}<p class="pulse">90-second challenge — step up and play!</p>`;
@@ -149,6 +234,8 @@ function drawRadar(cv: HTMLCanvasElement): void {
 
 function showResults(): void {
   phase = 'results'; targets = []; promptEl.textContent = '';
+  overlay.className = 'results';
+  sfx.results();
   phaseLabel.textContent = 'RESULTS'; timerEl.textContent = '';
   const score = totalScore();
   const acc = shots ? Math.round((hits / shots) * 100) : 0;
@@ -168,6 +255,8 @@ function showResults(): void {
     <p>Enter your 3-letter tag for the leaderboard:</p>
     <div id="initials"><input maxlength="1" /><input maxlength="1" /><input maxlength="1" /></div>
     <button id="save-btn">SAVE SCORE</button>
+    <button id="card-btn" style="background:#123a56">⬇ SCORE CARD PNG</button>
+    <button id="copy-btn" style="background:#123a56">⧉ COPY RESULT</button>
     <button id="again-btn" style="background:#123a56">↻ PLAY AGAIN</button>`;
   drawRadar(document.getElementById('radar') as HTMLCanvasElement);
   const inputs = Array.from(overlay.querySelectorAll<HTMLInputElement>('#initials input'));
@@ -185,23 +274,44 @@ function showResults(): void {
     board.push({ name, score, date: new Date().toISOString() });
     board.sort((a, b) => b.score - a.score);
     saveBoard(board);
+    sfx.saved();
     overlay.innerHTML = `<h2>🏆 ON THE WALL, ${name}!</h2>${boardHtml(name)}
       <button id="again-btn">↻ PLAY AGAIN</button>`;
     document.getElementById('again-btn')!.addEventListener('click', startRun);
     lastInput = performance.now();
   });
   document.getElementById('again-btn')!.addEventListener('click', startRun);
+  const cardData = (): ScoreCardData => ({
+    rank: rankFor(score), score,
+    flick: phaseScores.flick, tracking: phaseScores.tracking, decision: phaseScores.decision,
+    accuracy: acc, avgReactionMs: avgReaction, maxCombo,
+    tag: inputs.map((i) => i.value).join('').toUpperCase() || undefined,
+  });
+  document.getElementById('card-btn')!.addEventListener('click', () => {
+    downloadScoreCard(cardData()); lastInput = performance.now();
+  });
+  document.getElementById('copy-btn')!.addEventListener('click', async (ev) => {
+    const btn = ev.currentTarget as HTMLButtonElement;
+    try { await navigator.clipboard.writeText(scoreCardText(cardData())); btn.textContent = '✓ COPIED'; }
+    catch { btn.textContent = 'COPY FAILED'; }
+    lastInput = performance.now();
+  });
   lastInput = performance.now();
 }
 
 // ---------- run flow ----------
 function startRun(): void {
+  ensureAudio(); // start is always a click / Space press — a valid gesture
+  sfx.uiClick();
   phaseScores = { flick: 0, tracking: 0, decision: 0 };
   combo = 0; maxCombo = 0; hits = 0; shots = 0; reactionSum = 0; reactionCount = 0;
   targets = []; particles = []; floaters = []; dwellMs = 0;
+  trackingCarry = 0; lastCountdownSec = -1;
   phase = 'countdown';
   countdownEnd = performance.now() + 3000;
   overlay.innerHTML = '';
+  overlay.className = '';
+  showBanner('GET READY', 'FLICK — click the targets as fast as you can!');
   phaseLabel.textContent = 'GET READY';
   promptEl.textContent = 'FLICK — click the targets as fast as you can!';
   lastInput = performance.now();
@@ -209,21 +319,32 @@ function startRun(): void {
 
 function enterPhase(next: Phase, now: number): void {
   phase = next; phaseStart = now; targets = []; spawnTimer = 0; lockUntil = 0;
-  if (next === 'flick') { phaseLabel.textContent = '1 · FLICK'; promptEl.textContent = ''; }
+  sfx.phaseStart();
+  if (next === 'flick') {
+    phaseLabel.textContent = '1 · FLICK'; promptEl.textContent = '';
+    showBanner('1 · FLICK', 'Click the targets — build your combo!');
+  }
   if (next === 'tracking') {
     phaseLabel.textContent = '2 · TRACKING';
     promptEl.textContent = 'Keep your cursor on the comet!';
     comet = { x: W / 2, y: H / 2, t: 0 };
+    showBanner('2 · TRACKING', 'Keep your cursor on the comet!');
   }
   if (next === 'decision') {
     phaseLabel.textContent = '3 · DECISION';
     newDecisionPrompt(now);
+    showBanner('3 · DECISION', 'Hit only the matching shape + color!');
   }
 }
 
-function newDecisionPrompt(now: number): void {
-  decisionPrompt = { shape: pick(SHAPES), colorIdx: Math.floor(rand(0, 4)), until: now + 5000 };
+function renderDecisionPrompt(): void {
   promptEl.innerHTML = `Hit only: <span style="color:${COLORS[decisionPrompt.colorIdx]}">${COLOR_NAMES[decisionPrompt.colorIdx]} ${decisionPrompt.shape.toUpperCase()}S</span>`;
+}
+
+function newDecisionPrompt(now: number, announce = false): void {
+  decisionPrompt = { shape: pick(SHAPES), colorIdx: Math.floor(rand(0, 4)), until: now + 5000 };
+  renderDecisionPrompt();
+  if (announce) sfx.promptChange();
   targets.forEach((t) => { t.correct = t.shape === decisionPrompt.shape && t.color === COLORS[decisionPrompt.colorIdx]; });
 }
 
@@ -263,6 +384,7 @@ canvas.addEventListener('pointermove', (e) => {
   pointer.x = e.clientX; pointer.y = e.clientY; lastInput = performance.now();
 });
 canvas.addEventListener('pointerdown', (e) => {
+  ensureAudio();
   pointer.x = e.clientX; pointer.y = e.clientY; pointer.down = true; lastInput = performance.now();
   const now = performance.now();
   if (phase !== 'flick' && phase !== 'decision') return;
@@ -270,7 +392,7 @@ canvas.addEventListener('pointerdown', (e) => {
   shots++;
   // topmost target under pointer
   const idx = [...targets].reverse().findIndex((t) => Math.hypot(t.x - pointer.x, t.y - pointer.y) <= t.r + 6);
-  if (idx === -1) { combo = 0; return; }
+  if (idx === -1) { combo = 0; sfx.miss(); return; }
   const t = targets[targets.length - 1 - idx];
   targets.splice(targets.length - 1 - idx, 1);
   if (phase === 'decision' && !t.correct) {
@@ -278,6 +400,7 @@ canvas.addEventListener('pointerdown', (e) => {
     combo = 0; lockUntil = now + 500;
     floaters.push({ x: t.x, y: t.y, text: '-150', life: 0.9, color: '#ff5e7a' });
     burst(t.x, t.y, '#ff5e7a');
+    sfx.wrong();
     return;
   }
   hits++; combo++; maxCombo = Math.max(maxCombo, combo);
@@ -287,12 +410,17 @@ canvas.addEventListener('pointerdown', (e) => {
   if (phase === 'flick') phaseScores.flick += gained; else phaseScores.decision += gained;
   floaters.push({ x: t.x, y: t.y, text: `+${gained}`, life: 0.8, color: '#eaf6ff' });
   burst(t.x, t.y, t.color);
+  sfx.hit(combo);
+  if (combo % 10 === 0) sfx.comboMilestone();
 });
 window.addEventListener('pointerup', () => { pointer.down = false; });
 window.addEventListener('keydown', (e) => {
   lastInput = performance.now();
+  ensureAudio();
+  const typing = e.target instanceof HTMLInputElement; // initials entry
+  if (!typing && (e.key === 'm' || e.key === 'M')) { toggleMute(); renderMuteBtn(); }
   if (e.key === 'Escape' && !isBoardScreen) showAttract();
-  if (e.key === ' ' && phase === 'attract' && !isBoardScreen) { e.preventDefault(); startRun(); }
+  if (!typing && e.key === ' ' && phase === 'attract' && !isBoardScreen) { e.preventDefault(); startRun(); }
 });
 document.getElementById('kiosk-btn')!.addEventListener('click', () => {
   if (document.fullscreenElement) void document.exitFullscreen();
@@ -304,12 +432,21 @@ function drawBackground(now: number): void {
   const g = ctx.createLinearGradient(0, 0, 0, H);
   g.addColorStop(0, '#0a2a4a'); g.addColorStop(0.6, '#071a30'); g.addColorStop(1, '#040d18');
   ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
-  // skyline silhouette
-  ctx.fillStyle = 'rgba(4,16,30,.85)';
+  // skyline silhouette with twinkling windows
   const bw = 90;
   for (let i = 0; i * bw < W + bw; i++) {
     const h = 70 + ((i * 137) % 130);
+    ctx.fillStyle = 'rgba(4,16,30,.85)';
     ctx.fillRect(i * bw, H - h, bw - 6, h);
+    for (let wy = H - h + 14; wy < H - 12; wy += 22) {
+      for (let wx = i * bw + 10; wx < i * bw + bw - 18; wx += 20) {
+        const seed = Math.sin(wx * 12.9898 + wy * 78.233) * 43758.5453;
+        if (seed - Math.floor(seed) < 0.45) continue; // ~55% of windows lit
+        const twinkle = 0.35 + 0.3 * Math.sin(now / 900 + wx * 0.7 + wy);
+        ctx.fillStyle = `rgba(255,215,94,${twinkle.toFixed(3)})`;
+        ctx.fillRect(wx, wy, 7, 10);
+      }
+    }
   }
   // drifting clouds
   ctx.fillStyle = 'rgba(127,212,255,.07)';
@@ -318,6 +455,25 @@ function drawBackground(now: number): void {
     const y = 60 + i * 46;
     ctx.beginPath(); ctx.ellipse(x, y, 110, 24, 0, 0, Math.PI * 2); ctx.fill();
   }
+}
+
+/** Attract/board-screen ambience: drifting glowing orbs in the target palette. */
+function drawAttractFx(now: number): void {
+  for (let i = 0; i < 26; i++) {
+    const speed = 14 + (i % 5) * 7; // px/s upward drift, wraps around
+    const x = ((i * 173) % Math.max(W, 1)) + Math.sin(now / 1600 + i * 1.7) * 26;
+    const y = H - (((now / 1000) * speed + i * 97) % (H + 80)) + 40;
+    const r = 3 + (i % 4) * 2.2;
+    const pulse = 0.35 + 0.3 * Math.sin(now / 700 + i * 2.3);
+    ctx.save();
+    ctx.globalAlpha = Math.max(pulse, 0.08);
+    ctx.shadowColor = COLORS[i % COLORS.length];
+    ctx.shadowBlur = 16;
+    ctx.fillStyle = COLORS[i % COLORS.length];
+    ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+  }
+  ctx.globalAlpha = 1;
 }
 
 function drawShape(t: Target, now: number): void {
@@ -362,6 +518,7 @@ function frame(now: number): void {
   const dt = Math.min((now - lastFrame) / 1000, 0.05);
   lastFrame = now;
   drawBackground(now);
+  if (phase === 'attract') drawAttractFx(now); // also animates the board screen
 
   // idle auto-reset (booth mode): 20s without input outside gameplay
   if (!isBoardScreen && (phase === 'attract' || phase === 'results') && now - lastInput > 20_000) {
@@ -372,6 +529,8 @@ function frame(now: number): void {
   if (phase === 'countdown') {
     const left = Math.ceil((countdownEnd - now) / 1000);
     timerEl.textContent = left > 0 ? String(left) : 'GO!';
+    // Beep on 3/2/1; the phase-start sting marks GO (avoids stacking both).
+    if (left !== lastCountdownSec && left >= 1) { lastCountdownSec = left; sfx.countdownBeep(false); }
     if (now >= countdownEnd) enterPhase('flick', now);
   } else if (phase === 'flick' || phase === 'tracking' || phase === 'decision') {
     const elapsed = now - phaseStart;
@@ -385,15 +544,27 @@ function frame(now: number): void {
       const interval = 0.85 - (elapsed / PHASE_MS) * 0.35;
       if (spawnTimer <= 0 && targets.length < 3) { spawnFlick(now); spawnTimer = interval; }
     } else if (phase === 'tracking') {
-      comet.t += dt;
-      const speed = 1 + elapsed / PHASE_MS; // gets faster
-      comet.x = W / 2 + Math.sin(comet.t * 1.15 * speed) * W * 0.36;
-      comet.y = H / 2 + Math.sin(comet.t * 1.9 * speed + 1.3) * H * 0.3;
+      // Integrate phase time so speed really ramps 1x -> 2x. (Multiplying the
+      // sine argument by a growing speed made the effective rate ~3x by 30s,
+      // because d/dt[t*speed(t)] adds a t/30 term — untrackable at the end.)
+      const speed = 1 + elapsed / PHASE_MS;
+      comet.t += dt * speed;
+      comet.x = W / 2 + Math.sin(comet.t * 1.15) * W * 0.36;
+      comet.y = H / 2 + Math.sin(comet.t * 1.9 + 1.3) * H * 0.3;
       const on = Math.hypot(pointer.x - comet.x, pointer.y - comet.y) <= 46;
-      if (on) { dwellMs += dt * 1000; phaseScores.tracking += Math.round(dt * 110); }
+      if (on) {
+        dwellMs += dt * 1000;
+        // Carry the fraction: Math.round(dt*110) per frame paid ~120-144 pts/s
+        // depending on refresh rate; this pays exactly the intended 110 pts/s.
+        trackingCarry += dt * 110;
+        const whole = Math.floor(trackingCarry);
+        trackingCarry -= whole;
+        phaseScores.tracking += whole;
+        if (now >= trackTickAt) { trackTickAt = now + 250; sfx.trackTick(); }
+      }
       drawComet(on);
     } else if (phase === 'decision') {
-      if (now >= decisionPrompt.until) newDecisionPrompt(now);
+      if (now >= decisionPrompt.until) newDecisionPrompt(now, true);
       spawnTimer -= dt;
       if (spawnTimer <= 0 && targets.length < 6) { spawnDecision(now); spawnTimer = 0.55; }
       targets.forEach((t) => {
@@ -403,12 +574,17 @@ function frame(now: number): void {
       });
       if (now < lockUntil) {
         ctx.fillStyle = 'rgba(255,40,70,.14)'; ctx.fillRect(0, 0, W, H);
-        promptEl.textContent = '✖ WRONG TARGET!';
+        if (promptEl.textContent !== '✖ WRONG TARGET!') promptEl.textContent = '✖ WRONG TARGET!';
+      } else if (promptEl.textContent === '✖ WRONG TARGET!') {
+        renderDecisionPrompt(); // restore the prompt once the lockout ends
       }
     }
     // expire targets
     targets = targets.filter((t) => {
-      if (now - t.born > t.ttl) { if (phase === 'flick') combo = 0; return false; }
+      if (now - t.born > t.ttl) {
+        if (phase === 'flick') { if (combo > 0) sfx.expire(); combo = 0; }
+        return false;
+      }
       return true;
     });
     targets.forEach((t) => drawShape(t, now));

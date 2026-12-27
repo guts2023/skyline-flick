@@ -13,10 +13,34 @@ html, body { width: 100%; height: 100%; overflow: hidden; background: #06121f; f
 #overlay h2 { font-size: clamp(24px, 4vw, 40px); }
 #overlay p { font-size: 18px; color: #bfe6ff; max-width: 640px; line-height: 1.5; }
 #overlay .big { font-size: 64px; font-weight: 800; }
-#overlay button, #kiosk-btn { pointer-events: auto; background: #0e9be8; color: #fff; border: 0; border-radius: 999px; padding: 14px 38px; font-size: 20px; font-weight: 800; letter-spacing: .06em; cursor: pointer; box-shadow: 0 6px 24px rgba(14,155,232,.5); }
+#overlay button, #kiosk-btn, #mute-btn { pointer-events: auto; background: #0e9be8; color: #fff; border: 0; border-radius: 999px; padding: 14px 38px; font-size: 20px; font-weight: 800; letter-spacing: .06em; cursor: pointer; box-shadow: 0 6px 24px rgba(14,155,232,.5); }
 #overlay button:hover { background: #25b3ff; }
-#kiosk-btn { position: fixed; right: 16px; bottom: 16px; padding: 8px 16px; font-size: 13px; opacity: .55; }
-#kiosk-btn:hover { opacity: 1; }
+#kiosk-btn, #mute-btn { position: fixed; bottom: 16px; padding: 8px 16px; font-size: 13px; opacity: .55; }
+#kiosk-btn { right: 16px; }
+#mute-btn { left: 16px; }
+#kiosk-btn:hover, #mute-btn:hover { opacity: 1; }
+/* Phase transition banner: non-blocking, auto-fades (see showBanner in main.ts). */
+#phase-banner { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; pointer-events: none; opacity: 0; text-align: center; padding: 24px; }
+#phase-banner.show { animation: banner 1.5s ease-out forwards; }
+#banner-title { font-size: clamp(44px, 9vw, 96px); font-weight: 900; letter-spacing: .08em; color: #fff; text-shadow: 0 4px 34px rgba(14,155,232,.85), 0 2px 10px rgba(0,0,0,.7); }
+#banner-sub { font-size: clamp(16px, 2.6vw, 24px); font-weight: 700; letter-spacing: .1em; color: #bfe6ff; text-shadow: 0 2px 12px rgba(0,0,0,.8); }
+@keyframes banner { 0% { opacity: 0; transform: scale(.92); } 14% { opacity: 1; transform: scale(1); } 72% { opacity: 1; } 100% { opacity: 0; transform: scale(1.03); } }
+/* Attract / results entrance + idle motion (canvas orbs drawn in main.ts). */
+#overlay.attract h1 { animation: titleFloat 3.2s ease-in-out infinite; }
+#overlay.attract #start-btn { animation: startGlow 1.8s ease-in-out infinite; }
+#overlay.attract > *, #overlay.results > * { animation: fadeUp .55s ease-out both; }
+#overlay.attract > *:nth-child(2), #overlay.results > *:nth-child(2) { animation-delay: .07s; }
+#overlay.attract > *:nth-child(3), #overlay.results > *:nth-child(3) { animation-delay: .14s; }
+#overlay.attract > *:nth-child(4), #overlay.results > *:nth-child(4) { animation-delay: .21s; }
+#overlay.attract > *:nth-child(5), #overlay.results > *:nth-child(5) { animation-delay: .28s; }
+@keyframes titleFloat { 0%,100% { transform: translateY(0); } 50% { transform: translateY(-8px); } }
+@keyframes startGlow { 0%,100% { box-shadow: 0 6px 24px rgba(14,155,232,.5); transform: scale(1); } 50% { box-shadow: 0 6px 40px rgba(37,179,255,.95); transform: scale(1.04); } }
+@keyframes fadeUp { from { opacity: 0; transform: translateY(14px); } to { opacity: 1; transform: translateY(0); } }
+@media (prefers-reduced-motion: reduce) {
+  .pulse, #overlay.attract h1, #overlay.attract #start-btn,
+  #overlay.attract > *, #overlay.results > * { animation: none; }
+  #phase-banner.show { animation-duration: .01s; }
+}
 #initials { display: flex; gap: 10px; }
 #initials input { width: 58px; height: 72px; text-align: center; font-size: 40px; font-weight: 800; text-transform: uppercase; background: rgba(255,255,255,.08); color: #fff; border: 2px solid #2b6ea3; border-radius: 12px; outline: none; }
 #initials input:focus { border-color: #7fd4ff; }
@@ -28,3 +52,5 @@ table.board tr.me td { color: #ffd75e; font-weight: 800; }
 .stats div span { font-size: 13px; letter-spacing: .14em; color: #8fc9ee; }
 .pulse { animation: pulse 1.6s ease-in-out infinite; }
 @keyframes pulse { 0%,100% { opacity: .55; } 50% { opacity: 1; } }
+.board-tools { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; margin-top: 10px; }
+#overlay .board-tools button { padding: 7px 16px; font-size: 13px; box-shadow: none; opacity: .85; }
